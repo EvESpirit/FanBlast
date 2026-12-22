@@ -18,10 +18,20 @@ typedef struct notify_req {
     char msg[3075];
 } notify_req_t;
 
+extern int sceKernelGetCpuTemperature(int *out_c) __attribute__((weak));
+extern int sceKernelGetSocSensorTemperature(int sensor_id, int *out_c)
+    __attribute__((weak));
+extern int sceKernelGetCurrentFanDuty(uint16_t *out_duty,
+                                      uint64_t *out_chassis)
+    __attribute__((weak));
 extern int sceKernelSendNotificationRequest(int device, notify_req_t *req,
                                             size_t size, int blocking)
     __attribute__((weak));
 extern int sceKernelSetProcessName(const char *name) __attribute__((weak));
+
+static uint16_t load_le16(const uint8_t *p) {
+    return (uint16_t)p[0] | (uint16_t)((uint16_t)p[1] << 8);
+}
 
 static uint32_t load_le32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
@@ -146,4 +156,46 @@ int fan_icc_set_target_c256(int c256) {
     if (icc_ioctl(ICC_FAN_SET_AUTOSERVO, b) != 0 || b[0] != 0 || b[1] != 0)
         return -1;
     return 0;
+}
+
+void fan_read_telemetry(fan_telemetry_t *out) {
+    out->cpu_c = -1;
+    out->soc_c = -1;
+    out->duty_q10 = -1;
+    out->duty_pct = -1;
+
+    if (sceKernelGetCpuTemperature) {
+        int t = 0;
+        if (sceKernelGetCpuTemperature(&t) == 0 && t > 0 && t < 150)
+            out->cpu_c = t;
+    }
+    if (sceKernelGetSocSensorTemperature) {
+        int t = 0;
+        if (sceKernelGetSocSensorTemperature(0, &t) == 0 && t > 0 && t < 150)
+            out->soc_c = t;
+    }
+
+    uint16_t raw_duty = 0;
+    uint64_t chassis = 0;
+    int got_duty = 0;
+    if (sceKernelGetCurrentFanDuty &&
+        sceKernelGetCurrentFanDuty(&raw_duty, &chassis) == 0) {
+        got_duty = 1;
+    } else {
+        uint8_t b[ICC_FAN_BUF_SIZE];
+        memset(b, 0, sizeof(b));
+        if (icc_ioctl(ICC_FAN_GET_CURRENT_DUTY, b) == 0 &&
+            b[0] == 0 && b[1] == 0) {
+            raw_duty = load_le16(b + 2);
+            got_duty = 1;
+        }
+    }
+
+    if (got_duty && raw_duty <= 1024u) {
+        out->duty_q10 = (int)raw_duty;
+        int pct = (int)(((uint32_t)raw_duty * 100u + 512u) / 1024u);
+        if (pct > 100)
+            pct = 100;
+        out->duty_pct = pct;
+    }
 }

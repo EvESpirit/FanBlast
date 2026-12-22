@@ -8,10 +8,14 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
 #include <time.h>
 #include <unistd.h>
+
+#define LOG_HEARTBEAT_TICKS  15
+#define DUTY_NEAR_MAX_Q10    1000 // ~97.7% PWM
 
 static volatile sig_atomic_t g_stop = 0;
 
@@ -78,9 +82,21 @@ int main(void) {
         return 1;
     }
 
-    fan_log("main", "started: target=%d C (stock=%d C)",
-            active_c256 / 256, stock_c256 / 256);
+    fan_telemetry_t tel;
+    fan_read_telemetry(&tel);
+    fan_log("main",
+            "started: target=%d C (stock=%d C, initial=%d.%02d C) "
+            "CPU=%d C SoC=%d C duty=%d%% (%d/1024)",
+            active_c256 / 256, stock_c256 / 256,
+            initial_c256 >= 0 ? initial_c256 / 256 : -1,
+            initial_c256 >= 0 ? (initial_c256 % 256) * 100 / 256 : 0,
+            tel.cpu_c, tel.soc_c, tel.duty_pct, tel.duty_q10);
+
     fan_notify("FanBlast active -- Fans set to MAX");
+
+    int tick = 0;
+    int last_logged_pct = tel.duty_pct;
+    int reached_max = 0;
 
     while (!g_stop) {
         sleep_1s();
@@ -89,6 +105,25 @@ int main(void) {
         if (access(FANBLAST_STOP_PATH, F_OK) == 0) {
             fan_log("main", "stop file detected");
             break;
+        }
+
+        ++tick;
+        fan_read_telemetry(&tel);
+
+        int hit_max_now = (!reached_max && tel.duty_q10 >= DUTY_NEAR_MAX_Q10);
+        if (hit_max_now)
+            reached_max = 1;
+
+        int pct_delta = (tel.duty_pct >= 0 && last_logged_pct >= 0)
+                            ? abs(tel.duty_pct - last_logged_pct)
+                            : 0;
+        if (hit_max_now || pct_delta >= 5 || (tick % LOG_HEARTBEAT_TICKS == 0)) {
+            fan_log("main",
+                    "%sCPU=%d C SoC=%d C duty=%d%% (%d/1024) target=%d C stock=%d C",
+                    hit_max_now ? "MAX REACHED: " : "",
+                    tel.cpu_c, tel.soc_c, tel.duty_pct, tel.duty_q10,
+                    active_c256 / 256, stock_c256 / 256);
+            last_logged_pct = tel.duty_pct;
         }
     }
 
