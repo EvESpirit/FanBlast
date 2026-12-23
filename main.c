@@ -18,6 +18,9 @@
 #define DUTY_NEAR_MAX_Q10    1000 // ~97.7% PWM
 
 static volatile sig_atomic_t g_stop = 0;
+static volatile int g_our_c256 = -1;
+static volatile int g_prev_c256 = -1;
+static volatile int g_stock_c256 = FAN_STOCK_DEFAULT_C256;
 
 static void on_stop_signal(int sig) {
     (void)sig;
@@ -51,6 +54,31 @@ static int acquire_main_lock(void) {
     return -1;
 }
 
+static int apply_target(int target_c256) {
+    int prev = g_our_c256;
+    if (prev != target_c256)
+        g_prev_c256 = prev;
+    g_our_c256 = target_c256;
+
+    if (fan_icc_set_target_c256(target_c256) == 0)
+        return 0;
+
+    g_prev_c256 = target_c256;
+    g_our_c256 = prev;
+    return -1;
+}
+
+static int pick_initial_max_target(void) {
+    // 20C hits 100% PWM on normal temps; higher fallbacks if a fw enforces a floor
+    static const int candidates_c[] = {20, 25, 30, 35};
+    for (size_t i = 0; i < sizeof(candidates_c) / sizeof(candidates_c[0]); ++i) {
+        int c256 = FAN_C256(candidates_c[i]);
+        if (apply_target(c256) == 0)
+            return c256;
+    }
+    return -1;
+}
+
 int main(void) {
     fan_set_proc_name("FanBlast.elf");
 
@@ -63,18 +91,17 @@ int main(void) {
     (void)unlink(FANBLAST_STOP_PATH);
     install_signals();
 
-    int stock_c256 = FAN_STOCK_DEFAULT_C256;
     int initial_c256 = fan_icc_get_target_c256();
     if (fan_stock_ok(initial_c256)) {
-        stock_c256 = initial_c256;
+        g_stock_c256 = initial_c256;
         fan_stock_save(initial_c256);
     } else {
         int saved = fan_stock_load();
-        stock_c256 = fan_stock_ok(saved) ? saved : FAN_STOCK_DEFAULT_C256;
+        g_stock_c256 = fan_stock_ok(saved) ? saved : FAN_STOCK_DEFAULT_C256;
     }
 
-    int active_c256 = FAN_C256(20);
-    if (fan_icc_set_target_c256(active_c256) != 0) {
+    int active_c256 = pick_initial_max_target();
+    if (active_c256 < 0) {
         fan_log("main", "failed to write /dev/icc_fan (initial=%d errno=%d)",
                 initial_c256, errno);
         fan_notify("FanBlast error\nCould not access /dev/icc_fan");
@@ -87,7 +114,7 @@ int main(void) {
     fan_log("main",
             "started: target=%d C (stock=%d C, initial=%d.%02d C) "
             "CPU=%d C SoC=%d C duty=%d%% (%d/1024)",
-            active_c256 / 256, stock_c256 / 256,
+            active_c256 / 256, g_stock_c256 / 256,
             initial_c256 >= 0 ? initial_c256 / 256 : -1,
             initial_c256 >= 0 ? (initial_c256 % 256) * 100 / 256 : 0,
             tel.cpu_c, tel.soc_c, tel.duty_pct, tel.duty_q10);
@@ -122,22 +149,32 @@ int main(void) {
                     "%sCPU=%d C SoC=%d C duty=%d%% (%d/1024) target=%d C stock=%d C",
                     hit_max_now ? "MAX REACHED: " : "",
                     tel.cpu_c, tel.soc_c, tel.duty_pct, tel.duty_q10,
-                    active_c256 / 256, stock_c256 / 256);
+                    active_c256 / 256, g_stock_c256 / 256);
             last_logged_pct = tel.duty_pct;
         }
     }
 
-    if (fan_icc_set_target_c256(stock_c256) == 0) {
+    int restored = fan_icc_restore_if_ours(g_our_c256, g_prev_c256, g_stock_c256);
+    if (restored < 0)
+        restored = (fan_icc_set_target_c256(g_stock_c256) == 0) ? 1 : -1;
+
+    g_our_c256 = -1;
+    g_prev_c256 = -1;
+    (void)unlink(FANBLAST_STOP_PATH);
+
+    if (restored > 0) {
         fan_log("main", "stopped cleanly; restored stock target %d C",
-                stock_c256 / 256);
+                g_stock_c256 / 256);
         fan_notify("FanBlast stopped\nFan restored to Auto (%d C)",
-                   stock_c256 / 256);
+                   g_stock_c256 / 256);
+    } else if (restored == 0) {
+        fan_log("main", "stopped cleanly; fan already on stock/auto");
+        fan_notify("FanBlast stopped\nFan restored to Auto");
     } else {
         fan_log("main", "stopped; failed to restore stock target");
         fan_notify("FanBlast stopped\nCould not restore fan target");
     }
 
-    (void)unlink(FANBLAST_STOP_PATH);
     close(lock_fd);
     return 0;
 }

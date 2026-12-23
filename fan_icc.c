@@ -13,6 +13,12 @@
 #include <time.h>
 #include <unistd.h>
 
+_Static_assert(ICC_FAN_BUF_SIZE >= ((ICC_FAN_GET_CURRENT_DUTY >> 16) & 0x1fff) &&
+               ICC_FAN_BUF_SIZE >= ((ICC_FAN_SET_AUTOSERVO >> 16) & 0x1fff) &&
+               ICC_FAN_BUF_SIZE >= ((ICC_FAN_GET_AUTOSERVO >> 16) & 0x1fff) &&
+               ICC_FAN_BUF_SIZE >= ((ICC_FAN_GET_EXTENDED >> 16) & 0x1fff),
+               "ICC_FAN_BUF_SIZE smaller than ioctl transfer size");
+
 typedef struct notify_req {
     char reserved[45];
     char msg[3075];
@@ -113,6 +119,7 @@ void fan_stock_save(int c256) {
         (void)unlink(tmp);
 }
 
+// syscalls only so crash handlers and guard can call this safely
 static int icc_ioctl(unsigned long req, uint8_t buf[ICC_FAN_BUF_SIZE]) {
     int fd = open(ICC_FAN_DEV, O_RDWR, 0);
     if (fd < 0)
@@ -126,12 +133,21 @@ static int icc_ioctl(unsigned long req, uint8_t buf[ICC_FAN_BUF_SIZE]) {
     return rc < 0 ? -1 : 0;
 }
 
-int fan_icc_get_target_c256(void) {
+int fan_icc_get_obj(uint8_t sel, uint8_t out[ICC_FAN_OBJ_SIZE]) {
     uint8_t b[ICC_FAN_BUF_SIZE];
     memset(b, 0, sizeof(b));
+    b[2] = sel;
     if (icc_ioctl(ICC_FAN_GET_AUTOSERVO, b) != 0 || b[0] != 0 || b[1] != 0)
         return -1;
-    uint32_t v = load_le32(b + 4);
+    memcpy(out, b, ICC_FAN_OBJ_SIZE);
+    return 0;
+}
+
+int fan_icc_get_target_c256(void) {
+    uint8_t obj[ICC_FAN_OBJ_SIZE];
+    if (fan_icc_get_obj(0, obj) != 0)
+        return -1;
+    uint32_t v = load_le32(obj + 4);
     if (v > 255u * 256u)
         return -1;
     return (int)v;
@@ -143,11 +159,13 @@ int fan_icc_set_target_c256(int c256) {
     if (c256 > FAN_C256(100))
         c256 = FAN_C256(100);
 
-    uint8_t b[ICC_FAN_BUF_SIZE];
-    memset(b, 0, sizeof(b));
-    if (icc_ioctl(ICC_FAN_GET_AUTOSERVO, b) != 0 || b[0] != 0 || b[1] != 0)
+    uint8_t cur[ICC_FAN_OBJ_SIZE];
+    if (fan_icc_get_obj(0, cur) != 0)
         return -1;
 
+    uint8_t b[ICC_FAN_BUF_SIZE];
+    memset(b, 0, sizeof(b));
+    memcpy(b, cur, ICC_FAN_OBJ_SIZE);
     b[0] = 0;
     b[1] = 0;
     b[2] = 0;
@@ -155,7 +173,43 @@ int fan_icc_set_target_c256(int c256) {
 
     if (icc_ioctl(ICC_FAN_SET_AUTOSERVO, b) != 0 || b[0] != 0 || b[1] != 0)
         return -1;
+
+    uint8_t ver[ICC_FAN_OBJ_SIZE];
+    if (fan_icc_get_obj(0, ver) != 0)
+        return -1;
+    if (load_le32(ver + 4) != (uint32_t)c256) {
+        errno = EIO;
+        return -1;
+    }
     return 0;
+}
+
+int fan_icc_restore_if_ours(int ours_c256, int prev_c256, int stock_c256) {
+    if (!fan_stock_ok(stock_c256))
+        stock_c256 = FAN_STOCK_DEFAULT_C256;
+
+    uint8_t cur[ICC_FAN_OBJ_SIZE];
+    if (fan_icc_get_obj(0, cur) != 0)
+        return -1;
+
+    uint32_t active = load_le32(cur + 4);
+    if (active == (uint32_t)stock_c256)
+        return 0;
+    if ((ours_c256 < 0 || active != (uint32_t)ours_c256) &&
+        (prev_c256 < 0 || active != (uint32_t)prev_c256))
+        return 0;
+
+    uint8_t b[ICC_FAN_BUF_SIZE];
+    memset(b, 0, sizeof(b));
+    memcpy(b, cur, ICC_FAN_OBJ_SIZE);
+    b[0] = 0;
+    b[1] = 0;
+    b[2] = 0;
+    store_le32(b + 4, (uint32_t)stock_c256);
+
+    if (icc_ioctl(ICC_FAN_SET_AUTOSERVO, b) != 0 || b[0] != 0 || b[1] != 0)
+        return -1;
+    return 1;
 }
 
 void fan_read_telemetry(fan_telemetry_t *out) {

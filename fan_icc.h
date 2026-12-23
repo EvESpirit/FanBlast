@@ -36,7 +36,13 @@ int  fan_stock_ok(int c256);
 int  fan_stock_load(void);
 void fan_stock_save(int c256);
 
+// raw syscalls only (safe to call from crash handler / guard)
+int  fan_icc_get_obj(uint8_t sel, uint8_t out[ICC_FAN_OBJ_SIZE]);
 int  fan_icc_get_target_c256(void);
 int  fan_icc_set_target_c256(int c256);
+
+// restores stock_c256 on ch0 only if it still holds ours_c256 or prev_c256.
+// returns 1 restored, 0 untouched, -1 on error.
+int  fan_icc_restore_if_ours(int ours_c256, int prev_c256, int stock_c256);
 
 void fan_read_telemetry(fan_telemetry_t *out);
