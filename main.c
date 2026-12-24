@@ -135,6 +135,27 @@ int main(void) {
         }
 
         ++tick;
+
+        // ShellCore resets ch0 when switching home <-> game fan curves
+        int cur = fan_icc_get_target_c256();
+        if (cur >= 0 && cur != active_c256) {
+            if (fan_stock_ok(cur)) {
+                g_stock_c256 = cur;
+                fan_stock_save(cur);
+                fan_log("main",
+                        "firmware reset target to %d C (updated stock); re-applying %d C",
+                        cur / 256, active_c256 / 256);
+            } else {
+                fan_log("main",
+                        "target drifted to %d.%02d C; re-applying %d C",
+                        cur / 256, (cur % 256) * 100 / 256, active_c256 / 256);
+            }
+            if (apply_target(active_c256) != 0) {
+                fan_log("main", "re-apply target %d C failed (errno=%d)",
+                        active_c256 / 256, errno);
+            }
+        }
+
         fan_read_telemetry(&tel);
 
         int hit_max_now = (!reached_max && tel.duty_q10 >= DUTY_NEAR_MAX_Q10);
