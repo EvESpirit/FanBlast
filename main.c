@@ -15,6 +15,8 @@
 #include <unistd.h>
 
 #define LOG_HEARTBEAT_TICKS  15
+#define BOOST_CHECK_TICKS    8
+#define BOOST_REVERT_TICKS   4
 #define DUTY_NEAR_MAX_Q10    1000 // ~97.7% PWM
 
 static volatile sig_atomic_t g_stop = 0;
@@ -124,6 +126,11 @@ int main(void) {
     int tick = 0;
     int last_logged_pct = tel.duty_pct;
     int reached_max = 0;
+    int low_duty_ticks = 0;
+    int stepped_down = 0;
+    int step_check_ticks = 0;
+    int duty_before_step = -1;
+    int floor_locked = 0;
 
     while (!g_stop) {
         sleep_1s();
@@ -157,6 +164,47 @@ int main(void) {
         }
 
         fan_read_telemetry(&tel);
+
+        // cold boot: if duty sits below ~98% after 8s, step 20 -> 15 -> 10C (revert if it drops)
+        if (stepped_down && tel.duty_q10 >= 0) {
+            ++step_check_ticks;
+            if (step_check_ticks >= BOOST_REVERT_TICKS) {
+                if (duty_before_step >= 0 && tel.duty_q10 + 50 < duty_before_step) {
+                    fan_log("main",
+                            "duty dropped (%d -> %d Q10) at %d C; reverting to 20 C",
+                            duty_before_step, tel.duty_q10, active_c256 / 256);
+                    active_c256 = FAN_C256(20);
+                    (void)apply_target(active_c256);
+                    floor_locked = 1;
+                }
+                stepped_down = 0;
+                step_check_ticks = 0;
+            }
+        } else if (!floor_locked && tel.duty_q10 >= 0 &&
+                   tel.duty_q10 < DUTY_NEAR_MAX_Q10 &&
+                   active_c256 > FAN_C256(10)) {
+            ++low_duty_ticks;
+            if (low_duty_ticks >= BOOST_CHECK_TICKS) {
+                int next_c256 = active_c256 - FAN_C256(5);
+                if (next_c256 < FAN_C256(10))
+                    next_c256 = FAN_C256(10);
+                duty_before_step = tel.duty_q10;
+                if (apply_target(next_c256) == 0) {
+                    fan_log("main",
+                            "duty %d%% (%d/1024) below max; stepped target %d C -> %d C",
+                            tel.duty_pct, tel.duty_q10,
+                            active_c256 / 256, next_c256 / 256);
+                    active_c256 = next_c256;
+                    stepped_down = 1;
+                    step_check_ticks = 0;
+                } else {
+                    floor_locked = 1;
+                }
+                low_duty_ticks = 0;
+            }
+        } else {
+            low_duty_ticks = 0;
+        }
 
         int hit_max_now = (!reached_max && tel.duty_q10 >= DUTY_NEAR_MAX_Q10);
         if (hit_max_now)
