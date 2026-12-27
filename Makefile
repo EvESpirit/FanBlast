@@ -8,6 +8,7 @@ else
 endif
 
 TARGET := FanBlast.elf
+GUARD  := fanblast_guard.elf
 
 CFLAGS  := -O2 -march=znver2 -std=gnu17 -fPIC -fPIE \
            -ffunction-sections -fdata-sections \
@@ -21,7 +22,17 @@ all: $(TARGET)
 fan_icc.o: fan_icc.c fan_icc.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-main.o: main.c fan_icc.h
+guard.o: guard.c fan_icc.h
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+$(GUARD): guard.o fan_icc.o
+	$(CC) -o $@ $^ $(LDFLAGS)
+	$(STRIP) $@
+
+guard_blob.h: $(GUARD)
+	xxd -i $(GUARD) > $@
+
+main.o: main.c fan_icc.h guard_blob.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 $(TARGET): main.o fan_icc.o
@@ -29,7 +40,7 @@ $(TARGET): main.o fan_icc.o
 	$(STRIP) $@
 
 clean:
-	rm -f $(TARGET) *.o
+	rm -f $(TARGET) $(GUARD) guard_blob.h *.o
 
 deploy: $(TARGET)
 	$(PS5_DEPLOY) -h $(PS5_HOST) -p $(PS5_PORT) $(TARGET)

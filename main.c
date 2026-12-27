@@ -1,19 +1,28 @@
-// FanBlast.elf - pins the PS5 fan to 100% until stopped.
+// FanBlast.elf - pins the PS5 fan to 100% until stopped/killed,
+// then restores stock auto control (directly or via the embedded guard).
 
 #define _GNU_SOURCE
 
 #include "fan_icc.h"
+#include "guard_blob.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
+#define ELFLDR_PORT          9021
+#define GUARD_CHECK_TICKS    5
 #define LOG_HEARTBEAT_TICKS  15
 #define BOOST_CHECK_TICKS    8
 #define BOOST_REVERT_TICKS   4
@@ -50,32 +59,97 @@ static int acquire_main_lock(void) {
     int fd = open(FANBLAST_LOCK_PATH, O_RDWR | O_CREAT, 0666);
     if (fd < 0)
         return -1;
-    if (flock(fd, LOCK_EX | LOCK_NB) == 0)
-        return fd;
+    // brief retry in case the previous guard is still restoring
+    for (int i = 0; i < 20; ++i) {
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0)
+            return fd;
+        usleep(100000);
+    }
     close(fd);
     return -1;
 }
 
-static int apply_target(int target_c256) {
+static int guard_is_running(void) {
+    int fd = open(FANBLAST_GUARD_LOCK_PATH, O_RDWR | O_CREAT, 0666);
+    if (fd < 0)
+        return -1;
+    int busy = (flock(fd, LOCK_EX | LOCK_NB) != 0);
+    close(fd);
+    return busy;
+}
+
+static int send_guard_to_elfldr(void) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0)
+        return -1;
+
+    struct timeval tv = {2, 0};
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(ELFLDR_PORT);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+
+    size_t off = 0;
+    while (off < fanblast_guard_elf_len) {
+        ssize_t n = send(fd, fanblast_guard_elf + off,
+                         fanblast_guard_elf_len - off, MSG_NOSIGNAL);
+        if (n <= 0)
+            break;
+        off += (size_t)n;
+    }
+    close(fd);
+    return (off == fanblast_guard_elf_len) ? 0 : -1;
+}
+
+static void ensure_guard(void) {
+    static int warned = 0;
+    if (guard_is_running() != 0)
+        return;
+    if (send_guard_to_elfldr() == 0) {
+        warned = 0;
+        fan_log("main", "guard spawned via 127.0.0.1:%d", ELFLDR_PORT);
+    } else if (!warned) {
+        warned = 1;
+        fan_log("main", "guard unavailable (elfldr 127.0.0.1:%d unreachable)",
+                ELFLDR_PORT);
+    }
+}
+
+// write to lock file before the ioctl so even a mid-ioctl SIGKILL can restore
+static int apply_target(int lock_fd, int target_c256) {
     int prev = g_our_c256;
     if (prev != target_c256)
         g_prev_c256 = prev;
     g_our_c256 = target_c256;
+    fan_lock_write_record(lock_fd, (int)getpid(), g_our_c256,
+                          g_stock_c256, g_prev_c256);
 
     if (fan_icc_set_target_c256(target_c256) == 0)
         return 0;
 
+    // revert in-memory target on failure, keep attempted value in prev just in case
     g_prev_c256 = target_c256;
     g_our_c256 = prev;
+    fan_lock_write_record(lock_fd, (int)getpid(), g_our_c256,
+                          g_stock_c256, g_prev_c256);
     return -1;
 }
 
-static int pick_initial_max_target(void) {
+static int pick_initial_max_target(int lock_fd) {
     // 20C hits 100% PWM on normal temps; higher fallbacks if a fw enforces a floor
     static const int candidates_c[] = {20, 25, 30, 35};
     for (size_t i = 0; i < sizeof(candidates_c) / sizeof(candidates_c[0]); ++i) {
         int c256 = FAN_C256(candidates_c[i]);
-        if (apply_target(c256) == 0)
+        if (apply_target(lock_fd, c256) == 0)
             return c256;
     }
     return -1;
@@ -102,14 +176,19 @@ int main(void) {
         g_stock_c256 = fan_stock_ok(saved) ? saved : FAN_STOCK_DEFAULT_C256;
     }
 
-    int active_c256 = pick_initial_max_target();
+    fan_lock_write_record(lock_fd, (int)getpid(), -1, g_stock_c256, -1);
+
+    int active_c256 = pick_initial_max_target(lock_fd);
     if (active_c256 < 0) {
         fan_log("main", "failed to write /dev/icc_fan (initial=%d errno=%d)",
                 initial_c256, errno);
         fan_notify("FanBlast error\nCould not access /dev/icc_fan");
+        fan_lock_write_record(lock_fd, (int)getpid(), -1, g_stock_c256, -1);
         close(lock_fd);
         return 1;
     }
+
+    ensure_guard();
 
     fan_telemetry_t tel;
     fan_read_telemetry(&tel);
@@ -121,7 +200,7 @@ int main(void) {
             initial_c256 >= 0 ? (initial_c256 % 256) * 100 / 256 : 0,
             tel.cpu_c, tel.soc_c, tel.duty_pct, tel.duty_q10);
 
-    fan_notify("FanBlast active -- Fans set to MAX");
+    fan_notify("FanBlast active -- Fans set to MAX\nKill FanBlast.elf to restore Auto");
 
     int tick = 0;
     int last_logged_pct = tel.duty_pct;
@@ -142,6 +221,8 @@ int main(void) {
         }
 
         ++tick;
+        if (tick % GUARD_CHECK_TICKS == 0)
+            ensure_guard();
 
         // ShellCore resets ch0 when switching home <-> game fan curves
         int cur = fan_icc_get_target_c256();
@@ -157,7 +238,7 @@ int main(void) {
                         "target drifted to %d.%02d C; re-applying %d C",
                         cur / 256, (cur % 256) * 100 / 256, active_c256 / 256);
             }
-            if (apply_target(active_c256) != 0) {
+            if (apply_target(lock_fd, active_c256) != 0) {
                 fan_log("main", "re-apply target %d C failed (errno=%d)",
                         active_c256 / 256, errno);
             }
@@ -174,7 +255,7 @@ int main(void) {
                             "duty dropped (%d -> %d Q10) at %d C; reverting to 20 C",
                             duty_before_step, tel.duty_q10, active_c256 / 256);
                     active_c256 = FAN_C256(20);
-                    (void)apply_target(active_c256);
+                    (void)apply_target(lock_fd, active_c256);
                     floor_locked = 1;
                 }
                 stepped_down = 0;
@@ -189,7 +270,7 @@ int main(void) {
                 if (next_c256 < FAN_C256(10))
                     next_c256 = FAN_C256(10);
                 duty_before_step = tel.duty_q10;
-                if (apply_target(next_c256) == 0) {
+                if (apply_target(lock_fd, next_c256) == 0) {
                     fan_log("main",
                             "duty %d%% (%d/1024) below max; stepped target %d C -> %d C",
                             tel.duty_pct, tel.duty_q10,
@@ -223,12 +304,14 @@ int main(void) {
         }
     }
 
+    // clean exit: restore stock before clearing lock record
     int restored = fan_icc_restore_if_ours(g_our_c256, g_prev_c256, g_stock_c256);
     if (restored < 0)
         restored = (fan_icc_set_target_c256(g_stock_c256) == 0) ? 1 : -1;
 
     g_our_c256 = -1;
     g_prev_c256 = -1;
+    fan_lock_write_record(lock_fd, (int)getpid(), -1, g_stock_c256, -1);
     (void)unlink(FANBLAST_STOP_PATH);
 
     if (restored > 0) {

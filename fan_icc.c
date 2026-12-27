@@ -253,3 +253,16 @@ void fan_read_telemetry(fan_telemetry_t *out) {
         out->duty_pct = pct;
     }
 }
+
+void fan_lock_write_record(int fd, int pid, int ours_c256, int stock_c256,
+                           int prev_c256) {
+    if (fd < 0)
+        return;
+    char line[64];
+    int n = snprintf(line, sizeof(line), "%d %d %d %d\n",
+                     pid, ours_c256, stock_c256, prev_c256);
+    if (n <= 0 || n >= (int)sizeof(line))
+        return;
+    if (pwrite(fd, line, (size_t)n, 0) == n)
+        (void)ftruncate(fd, (off_t)n);
+}

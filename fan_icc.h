@@ -3,6 +3,7 @@
 #include <stdint.h>
 
 #define FANBLAST_LOCK_PATH       "/system_tmp/fanblast.lock"
+#define FANBLAST_GUARD_LOCK_PATH "/system_tmp/fanblast-guard.lock"
 #define FANBLAST_STOCK_PATH      "/system_tmp/fanblast.stock"
 #define FANBLAST_STOP_PATH       "/system_tmp/fanblast.stop"
 #define FANBLAST_LOG_PATH        "/system_tmp/fanblast.log"
@@ -46,3 +47,5 @@ int  fan_icc_set_target_c256(int c256);
 int  fan_icc_restore_if_ours(int ours_c256, int prev_c256, int stock_c256);
 
 void fan_read_telemetry(fan_telemetry_t *out);
+void fan_lock_write_record(int fd, int pid, int ours_c256, int stock_c256,
+                           int prev_c256);
