@@ -32,10 +32,20 @@ static volatile sig_atomic_t g_stop = 0;
 static volatile int g_our_c256 = -1;
 static volatile int g_prev_c256 = -1;
 static volatile int g_stock_c256 = FAN_STOCK_DEFAULT_C256;
+static char g_altstack[64 * 1024];
 
 static void on_stop_signal(int sig) {
     (void)sig;
     g_stop = 1;
+}
+
+static void on_fatal_signal(int sig) {
+    int ours = g_our_c256;
+    int prev = g_prev_c256;
+    int stock = g_stock_c256;
+    if (ours >= 0 || prev >= 0)
+        (void)fan_icc_restore_if_ours(ours, prev, stock);
+    raise(sig);
 }
 
 static void install_signals(void) {
@@ -46,6 +56,23 @@ static void install_signals(void) {
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGHUP, &sa, NULL);
+    signal(SIGPIPE, SIG_IGN);
+
+    stack_t ss;
+    memset(&ss, 0, sizeof(ss));
+    ss.ss_sp = g_altstack;
+    ss.ss_size = sizeof(g_altstack);
+    (void)sigaltstack(&ss, NULL);
+
+    static const int fatal_sigs[] = {
+        SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGSYS
+    };
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_fatal_signal;
+    sa.sa_flags = SA_ONSTACK | SA_RESETHAND;
+    sigemptyset(&sa.sa_mask);
+    for (size_t i = 0; i < sizeof(fatal_sigs) / sizeof(fatal_sigs[0]); ++i)
+        sigaction(fatal_sigs[i], &sa, NULL);
 }
 
 static void sleep_1s(void) {

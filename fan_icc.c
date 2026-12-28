@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -70,7 +71,12 @@ void fan_notify(const char *fmt, ...) {
 }
 
 void fan_log(const char *tag, const char *fmt, ...) {
-    FILE *f = fopen(FANBLAST_LOG_PATH, "a");
+    struct stat st;
+    const char *mode = "a";
+    if (stat(FANBLAST_LOG_PATH, &st) == 0 && st.st_size > 65536)
+        mode = "w";
+
+    FILE *f = fopen(FANBLAST_LOG_PATH, mode);
     if (!f)
         return;
 
