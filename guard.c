@@ -15,8 +15,12 @@ int main(void) {
     fan_set_proc_name("FanBlast-guard.elf");
 
     int gfd = open(FANBLAST_GUARD_LOCK_PATH, O_RDWR | O_CREAT, 0666);
-    if (gfd < 0 || flock(gfd, LOCK_EX | LOCK_NB) != 0)
+    if (gfd < 0)
+        return 0;
+    if (flock(gfd, LOCK_EX | LOCK_NB) != 0) {
+        close(gfd);
         return 0; // another guard is already running
+    }
 
     int lfd = open(FANBLAST_LOCK_PATH, O_RDWR, 0);
     if (lfd < 0) {

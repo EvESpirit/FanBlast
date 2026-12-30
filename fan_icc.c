@@ -80,8 +80,8 @@ void fan_log(const char *tag, const char *fmt, ...) {
     if (!f)
         return;
 
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    struct timespec ts = {0, 0};
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
     fprintf(f, "[%lld.%03ld] %s: ",
             (long long)ts.tv_sec, ts.tv_nsec / 1000000L, tag);
 
@@ -269,6 +269,9 @@ void fan_lock_write_record(int fd, int pid, int ours_c256, int stock_c256,
                      pid, ours_c256, stock_c256, prev_c256);
     if (n <= 0 || n >= (int)sizeof(line))
         return;
-    if (pwrite(fd, line, (size_t)n, 0) == n)
-        (void)ftruncate(fd, (off_t)n);
+    if (pwrite(fd, line, (size_t)n, 0) == n) {
+        if (ftruncate(fd, (off_t)n) != 0) {
+            // best-effort trim of leftover bytes
+        }
+    }
 }

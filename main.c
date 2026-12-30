@@ -28,11 +28,14 @@
 #define BOOST_REVERT_TICKS   4
 #define DUTY_NEAR_MAX_Q10    1000 // ~97.7% PWM
 
+_Static_assert(SIG_ATOMIC_MIN <= -1 && SIG_ATOMIC_MAX >= FAN_C256(100),
+               "sig_atomic_t too narrow for FanBlast target state");
+
 static volatile sig_atomic_t g_stop = 0;
-static volatile int g_our_c256 = -1;
-static volatile int g_prev_c256 = -1;
-static volatile int g_stock_c256 = FAN_STOCK_DEFAULT_C256;
-static char g_altstack[64 * 1024];
+static volatile sig_atomic_t g_our_c256 = -1;
+static volatile sig_atomic_t g_prev_c256 = -1;
+static volatile sig_atomic_t g_stock_c256 = FAN_STOCK_DEFAULT_C256;
+_Alignas(16) static char g_altstack[64 * 1024];
 
 static void on_stop_signal(int sig) {
     (void)sig;
@@ -40,9 +43,9 @@ static void on_stop_signal(int sig) {
 }
 
 static void on_fatal_signal(int sig) {
-    int ours = g_our_c256;
-    int prev = g_prev_c256;
-    int stock = g_stock_c256;
+    int ours = (int)g_our_c256;
+    int prev = (int)g_prev_c256;
+    int stock = (int)g_stock_c256;
     if (ours >= 0 || prev >= 0)
         (void)fan_icc_restore_if_ours(ours, prev, stock);
     raise(sig);
@@ -69,7 +72,7 @@ static void install_signals(void) {
     };
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_fatal_signal;
-    sa.sa_flags = SA_ONSTACK | SA_RESETHAND;
+    sa.sa_flags = (int)(SA_ONSTACK | SA_RESETHAND);
     sigemptyset(&sa.sa_mask);
     for (size_t i = 0; i < sizeof(fatal_sigs) / sizeof(fatal_sigs[0]); ++i)
         sigaction(fatal_sigs[i], &sa, NULL);
@@ -129,6 +132,8 @@ static int send_guard_to_elfldr(void) {
     while (off < fanblast_guard_elf_len) {
         ssize_t n = send(fd, fanblast_guard_elf + off,
                          fanblast_guard_elf_len - off, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR)
+            continue;
         if (n <= 0)
             break;
         off += (size_t)n;
@@ -153,12 +158,12 @@ static void ensure_guard(void) {
 
 // write to lock file before the ioctl so even a mid-ioctl SIGKILL can restore
 static int apply_target(int lock_fd, int target_c256) {
-    int prev = g_our_c256;
+    int prev = (int)g_our_c256;
     if (prev != target_c256)
         g_prev_c256 = prev;
     g_our_c256 = target_c256;
-    fan_lock_write_record(lock_fd, (int)getpid(), g_our_c256,
-                          g_stock_c256, g_prev_c256);
+    fan_lock_write_record(lock_fd, (int)getpid(), (int)g_our_c256,
+                          (int)g_stock_c256, (int)g_prev_c256);
 
     if (fan_icc_set_target_c256(target_c256) == 0)
         return 0;
@@ -166,8 +171,8 @@ static int apply_target(int lock_fd, int target_c256) {
     // revert in-memory target on failure, keep attempted value in prev just in case
     g_prev_c256 = target_c256;
     g_our_c256 = prev;
-    fan_lock_write_record(lock_fd, (int)getpid(), g_our_c256,
-                          g_stock_c256, g_prev_c256);
+    fan_lock_write_record(lock_fd, (int)getpid(), (int)g_our_c256,
+                          (int)g_stock_c256, (int)g_prev_c256);
     return -1;
 }
 
@@ -203,14 +208,14 @@ int main(void) {
         g_stock_c256 = fan_stock_ok(saved) ? saved : FAN_STOCK_DEFAULT_C256;
     }
 
-    fan_lock_write_record(lock_fd, (int)getpid(), -1, g_stock_c256, -1);
+    fan_lock_write_record(lock_fd, (int)getpid(), -1, (int)g_stock_c256, -1);
 
     int active_c256 = pick_initial_max_target(lock_fd);
     if (active_c256 < 0) {
         fan_log("main", "failed to write /dev/icc_fan (initial=%d errno=%d)",
                 initial_c256, errno);
         fan_notify("FanBlast error\nCould not access /dev/icc_fan");
-        fan_lock_write_record(lock_fd, (int)getpid(), -1, g_stock_c256, -1);
+        fan_lock_write_record(lock_fd, (int)getpid(), -1, (int)g_stock_c256, -1);
         close(lock_fd);
         return 1;
     }
@@ -222,7 +227,7 @@ int main(void) {
     fan_log("main",
             "started: target=%d C (stock=%d C, initial=%d.%02d C) "
             "CPU=%d C SoC=%d C duty=%d%% (%d/1024)",
-            active_c256 / 256, g_stock_c256 / 256,
+            active_c256 / 256, (int)g_stock_c256 / 256,
             initial_c256 >= 0 ? initial_c256 / 256 : -1,
             initial_c256 >= 0 ? (initial_c256 % 256) * 100 / 256 : 0,
             tel.cpu_c, tel.soc_c, tel.duty_pct, tel.duty_q10);
@@ -326,26 +331,28 @@ int main(void) {
                     "%sCPU=%d C SoC=%d C duty=%d%% (%d/1024) target=%d C stock=%d C",
                     hit_max_now ? "MAX REACHED: " : "",
                     tel.cpu_c, tel.soc_c, tel.duty_pct, tel.duty_q10,
-                    active_c256 / 256, g_stock_c256 / 256);
+                    active_c256 / 256, (int)g_stock_c256 / 256);
             last_logged_pct = tel.duty_pct;
         }
     }
 
     // clean exit: restore stock before clearing lock record
-    int restored = fan_icc_restore_if_ours(g_our_c256, g_prev_c256, g_stock_c256);
+    int stock_c256 = (int)g_stock_c256;
+    int restored = fan_icc_restore_if_ours((int)g_our_c256, (int)g_prev_c256,
+                                           stock_c256);
     if (restored < 0)
-        restored = (fan_icc_set_target_c256(g_stock_c256) == 0) ? 1 : -1;
+        restored = (fan_icc_set_target_c256(stock_c256) == 0) ? 1 : -1;
 
     g_our_c256 = -1;
     g_prev_c256 = -1;
-    fan_lock_write_record(lock_fd, (int)getpid(), -1, g_stock_c256, -1);
+    fan_lock_write_record(lock_fd, (int)getpid(), -1, stock_c256, -1);
     (void)unlink(FANBLAST_STOP_PATH);
 
     if (restored > 0) {
         fan_log("main", "stopped cleanly; restored stock target %d C",
-                g_stock_c256 / 256);
+                stock_c256 / 256);
         fan_notify("FanBlast stopped\nFan restored to Auto (%d C)",
-                   g_stock_c256 / 256);
+                   stock_c256 / 256);
     } else if (restored == 0) {
         fan_log("main", "stopped cleanly; fan already on stock/auto");
         fan_notify("FanBlast stopped\nFan restored to Auto");
